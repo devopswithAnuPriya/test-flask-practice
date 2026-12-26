@@ -1,0 +1,120 @@
+name: CI-CD
+
+on:
+  push:
+    branches: [main]
+
+concurrency:
+  group: deploy-production
+
+jobs:
+  pipeline:
+    runs-on: ubuntu-latest
+    env:
+      IMAGE_TAG: ${{ github.sha }}
+    steps:
+      - name: Checkout
+        id: checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        id: install
+        run: pip install -r requirements.txt
+
+      - name: Test
+        id: test
+        run: python -m pytest -v
+
+      - name: Configure AWS credentials
+        id: aws
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ secrets.AWS_REGION }}
+
+      - name: Log in to ECR
+        id: ecr
+        uses: aws-actions/amazon-ecr-login@v2
+
+      - name: Build
+        id: build
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:${{ github.sha }}
+        run: docker build -t "$IMAGE" .
+
+      - name: Push to ECR
+        id: push
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:${{ github.sha }}
+        run: docker push "$IMAGE"
+
+      - name: Deploy to EC2
+        id: deploy
+        env:
+          IMAGE: ${{ steps.ecr.outputs.registry }}/${{ secrets.ECR_REPOSITORY }}:${{ github.sha }}
+          SSH_KEY: ${{ secrets.EC2_SSH_KEY }}
+          TARGET: ${{ secrets.EC2_USER }}@${{ secrets.EC2_HOST }}
+          MONGO_URI: ${{ secrets.MONGO_URI }}
+          SECRET_KEY: ${{ secrets.SECRET_KEY }}
+        run: |
+          install -m 600 /dev/null key.pem
+          printf '%s\n' "$SSH_KEY" > key.pem
+          SSH_OPTS="-i key.pem -o StrictHostKeyChecking=accept-new"
+          printf 'MONGO_URI=%s\nSECRET_KEY=%s\n' "$MONGO_URI" "$SECRET_KEY" |
+            ssh $SSH_OPTS "$TARGET" 'umask 077; cat > app.env'
+          scp $SSH_OPTS scripts/deploy.sh "$TARGET:deploy.sh"
+          ssh $SSH_OPTS "$TARGET" "bash deploy.sh '$IMAGE'"
+
+      - name: Notify by email
+        if: ${{ !cancelled() }}
+        env:
+          STATUS: ${{ job.status }}
+          STEPS: ${{ toJSON(steps) }}
+          BRANCH: ${{ github.ref_name }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          TARGET: ${{ secrets.EC2_HOST }}
+          REPO: ${{ secrets.ECR_REPOSITORY }}
+          SMTP_SERVER: ${{ secrets.SMTP_SERVER }}
+          SMTP_USERNAME: ${{ secrets.SMTP_USERNAME }}
+          SMTP_PASSWORD: ${{ secrets.SMTP_PASSWORD }}
+          MAIL_TO: ${{ secrets.MAIL_TO }}
+        run: |
+          python3 - <<'PY'
+          import json, os, smtplib, ssl
+          from email.message import EmailMessage
+
+          e = os.environ
+          steps = json.loads(e["STEPS"])
+          sha = e["IMAGE_TAG"]
+          stages = {"checkout": "checkout", "install": "install dependencies",
+                    "test": "test", "aws": "push (AWS login)", "ecr": "push (ECR login)",
+                    "build": "build", "push": "push", "deploy": "deploy"}
+          failed = next((label for key, label in stages.items()
+                         if steps.get(key, {}).get("outcome") == "failure"), "setup")
+
+          if e["STATUS"] == "success":
+              subject = f"✅ SUCCESS: {sha[:7]} deployed from {e['BRANCH']}"
+              body = (f"Deployment succeeded and passed the health check.\n\n"
+                      f"Commit: {sha}\nBranch: {e['BRANCH']}\n"
+                      f"Image tag pushed to ECR: {e['REPO']}:{sha}\n"
+                      f"EC2 target: {e['TARGET']}\nPipeline run: {e['RUN_URL']}\n")
+          else:
+              subject = f"❌ FAILED at {failed} stage: {sha[:7]} on {e['BRANCH']}"
+              body = (f"The pipeline failed.\n\nFailed stage: {failed}\n"
+                      f"Commit: {sha}\nBranch: {e['BRANCH']}\n"
+                      f"Logs: {e['RUN_URL']}\n")
+
+          msg = EmailMessage()
+          msg["Subject"], msg["From"], msg["To"] = subject, e["SMTP_USERNAME"], e["MAIL_TO"]
+          msg.set_content(body)
+          with smtplib.SMTP(e["SMTP_SERVER"], 587, timeout=30) as s:
+              s.starttls(context=ssl.create_default_context())
+              s.login(e["SMTP_USERNAME"], e["SMTP_PASSWORD"])
+              s.send_message(msg)
+          PY
